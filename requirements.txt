@@ -1,0 +1,5 @@
+xlrd>=1.2,<2          # reads .xls (legacy format from QuantStudio)
+pandas>=1.5
+openpyxl>=3.1
+matplotlib>=3.7
+numpy>=1.24
