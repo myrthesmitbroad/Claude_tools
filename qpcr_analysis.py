@@ -122,6 +122,27 @@ def sample_sort_key(s):
         return (1, str(s))
 
 
+def guess_condition(sample_name: str) -> str:
+    """Infer a condition name from a sample name by stripping trailing replicate identifiers.
+
+    Examples:
+      "Control_1" -> "Control"
+      "Treatment_A" -> "Treatment"
+      "KO-2"       -> "KO"
+      "1"          -> "1"   (no suffix to strip, returned as-is)
+    """
+    s = str(sample_name).strip()
+    # Strip trailing separator + number, e.g. "_1", "-2", " 3"
+    stripped = re.sub(r'[\s_\-]+\d+$', '', s).strip()
+    if stripped and stripped != s:
+        return stripped
+    # Strip trailing separator + single letter, e.g. "_A", "-B"
+    stripped = re.sub(r'[\s_\-]+[A-Za-z]$', '', s).strip()
+    if stripped and stripped != s:
+        return stripped
+    return s  # No recognizable suffix → use the sample name itself
+
+
 # ANSI colour helpers (gracefully disabled if terminal doesn't support them)
 _USE_COLOR = sys.stdout.isatty()
 
@@ -692,7 +713,8 @@ def tkinter_config_ui(samples, targets, default_output="qpcr_results.xlsx",
         return sorted({v.get().strip() for v in condition_vars.values()
                        if v.get().strip()})
 
-    excl_listbox_ref = [None]   # forward reference; filled after widget is created
+    excl_listbox_ref  = [None]   # forward reference; filled after widget is created
+    order_listbox_ref = [None]   # forward reference for plot-order listbox
 
     def refresh_combos(_event=None):
         opts = get_unique_conditions()
@@ -709,17 +731,72 @@ def tkinter_config_ui(samples, targets, default_output="qpcr_results.xlsx",
             for i, opt in enumerate(opts):
                 if opt in prev:
                     lb.selection_set(i)
+        # Refresh plot-order listbox: add new conditions, remove gone ones,
+        # keep existing order for conditions that are still present
+        olb = order_listbox_ref[0]
+        if olb is not None:
+            current = list(olb.get(0, tk.END))
+            new_set = set(opts)
+            # Keep existing order, drop removed conditions
+            kept = [c for c in current if c in new_set]
+            # Append any brand-new conditions at the end
+            kept_set = set(kept)
+            kept += [c for c in opts if c not in kept_set]
+            olb.delete(0, tk.END)
+            for c in kept:
+                olb.insert(tk.END, c)
 
     for ri, sample in enumerate(samples):
         tk.Label(s_inner, text=str(sample), width=10, anchor="center",
                  relief="groove").grid(row=ri, column=0, padx=2, pady=1, sticky="ew")
-        var = tk.StringVar()
+        var = tk.StringVar(value=guess_condition(sample))
         condition_vars[sample] = var
         cb = ttk.Combobox(s_inner, textvariable=var, width=22)
         cb.grid(row=ri, column=1, padx=2, pady=1, sticky="ew")
         condition_combos[sample] = cb
         cb.bind("<KeyRelease>", refresh_combos)
         cb.bind("<<ComboboxSelected>>", refresh_combos)
+
+    # ---- plot order sub-panel (bottom of left panel) ----------------------
+    tk.Frame(left, height=1, bg="gray70").grid(
+        row=2, column=0, columnspan=2, sticky="ew", pady=(8, 4))
+    tk.Label(left, text="Plot order  (select + ↑/↓ to reorder):",
+             anchor="w", font=("Helvetica", 9)).grid(
+        row=3, column=0, columnspan=2, sticky="w")
+
+    order_frame = tk.Frame(left)
+    order_frame.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(2, 4))
+
+    order_listbox = tk.Listbox(order_frame, selectmode=tk.SINGLE,
+                               height=4, width=24, exportselection=False)
+    order_listbox.pack(side="left", fill="both", expand=True)
+    order_listbox_ref[0] = order_listbox
+
+    btn_col = tk.Frame(order_frame)
+    btn_col.pack(side="left", padx=(4, 0))
+
+    def move_up():
+        sel = order_listbox.curselection()
+        if not sel or sel[0] == 0:
+            return
+        i = sel[0]
+        val = order_listbox.get(i)
+        order_listbox.delete(i)
+        order_listbox.insert(i - 1, val)
+        order_listbox.selection_set(i - 1)
+
+    def move_down():
+        sel = order_listbox.curselection()
+        if not sel or sel[0] == order_listbox.size() - 1:
+            return
+        i = sel[0]
+        val = order_listbox.get(i)
+        order_listbox.delete(i)
+        order_listbox.insert(i + 1, val)
+        order_listbox.selection_set(i + 1)
+
+    tk.Button(btn_col, text="↑", command=move_up,  width=3).pack(pady=(0, 2))
+    tk.Button(btn_col, text="↓", command=move_down, width=3).pack()
 
     # ---- right panel: settings --------------------------------------------
     right = tk.LabelFrame(root, text="Analysis Settings", padx=10, pady=10)
@@ -783,6 +860,7 @@ def tkinter_config_ui(samples, targets, default_output="qpcr_results.xlsx",
     excl_scroll.pack(side="right", fill="y")
     excl_listbox.pack(side="left", fill="both", expand=True)
     excl_listbox_ref[0] = excl_listbox   # satisfy forward reference
+    refresh_combos()  # populate control_combo and exclude listbox with inferred defaults
 
     # ---- Run button -------------------------------------------------------
     def run():
@@ -812,6 +890,7 @@ def tkinter_config_ui(samples, targets, default_output="qpcr_results.xlsx",
             )
             return
         exclude_conds = [excl_listbox.get(i) for i in excl_listbox.curselection()]
+        condition_order = list(order_listbox.get(0, tk.END))
         result.update({
             "hk_gene":             hk,
             "experiment_name":     exp_var.get().strip() or "qPCR Experiment",
@@ -819,6 +898,7 @@ def tkinter_config_ui(samples, targets, default_output="qpcr_results.xlsx",
             "control_condition":   ctrl,
             "output_path":         out_var.get().strip() or default_output,
             "exclude_conditions":  exclude_conds,
+            "condition_order":     condition_order,
         })
         root.destroy()
 
@@ -835,7 +915,8 @@ def tkinter_config_ui(samples, targets, default_output="qpcr_results.xlsx",
 
     return (result["hk_gene"], result["experiment_name"],
             result["condition_map"], result["control_condition"],
-            result["output_path"], result["exclude_conditions"])
+            result["output_path"], result["exclude_conditions"],
+            result["condition_order"])
 
 
 # ---------------------------------------------------------------------------
@@ -925,7 +1006,7 @@ def numpy_arange(n):
 
 
 def create_plots(df_avg, hk_gene, experiment_name, output_prefix,
-                 exclude_conditions=None):
+                 exclude_conditions=None, condition_order=None):
     """
     Save two figures (Norm to HK and Fold Change), each as PDF + PNG.
     Each figure contains:
@@ -945,12 +1026,17 @@ def create_plots(df_avg, hk_gene, experiment_name, output_prefix,
     ].copy()
     targets = sorted(df_plot["TargetName"].unique())
 
-    # Preserve condition entry order, filtering excluded ones
-    seen = {}
-    for c in df_avg["Condition"]:
-        if c not in exclude_conditions:
-            seen[c] = None
-    conditions = list(seen.keys())
+    # Use user-specified order when available; fall back to first-appearance order
+    if condition_order:
+        present = set(df_plot["Condition"].unique())
+        conditions = [c for c in condition_order
+                      if c in present and c not in exclude_conditions]
+    else:
+        seen = {}
+        for c in df_avg["Condition"]:
+            if c not in exclude_conditions:
+                seen[c] = None
+        conditions = list(seen.keys())
 
     n_t = len(targets)
     n_c = len(conditions)
@@ -977,14 +1063,14 @@ def create_plots(df_avg, hk_gene, experiment_name, output_prefix,
         overview_w  = max(6, n_t * (n_c * 0.55 + 0.7) + 2.5)
         subplot_col_w = max(1.8, n_c * 0.9 + 0.6)
         fig_w = max(overview_w, n_t * subplot_col_w + 1.5)
-        fig_h = 9.5
+        fig_h = 11.0
 
         fig = plt.figure(figsize=(fig_w, fig_h))
         gs  = gridspec.GridSpec(
             2, n_t,
-            height_ratios=[1.6, 1.0],
-            hspace=0.55, wspace=0.45,
-            left=0.07, right=0.88, top=0.92, bottom=0.08,
+            height_ratios=[1.6, 1.2],
+            hspace=0.75, wspace=0.45,
+            left=0.07, right=0.88, top=0.92, bottom=0.12,
         )
 
         # ---- overview (spans all columns) ---------------------------------
@@ -1006,15 +1092,21 @@ def create_plots(df_avg, hk_gene, experiment_name, output_prefix,
                 c: df_c_map[c][df_c_map[c]["TargetName"] == target]
                 for c in conditions
             }
+            bar_w_sub = min(bar_w, 0.35)
             _draw_bars(
-                ax_sub, [target], conditions, colors, min(bar_w, 0.35),
+                ax_sub, [target], conditions, colors, bar_w_sub,
                 sub_df_c_map, value_col,
                 ylabel=(ylabel if t_idx == 0 else ""),
                 show_legend=False, show_xlabel=False,
             )
-            ax_sub.set_title(target, fontsize=9, pad=4)
-            ax_sub.tick_params(axis="x", bottom=False)
-            ax_sub.set_xticks([])
+            ax_sub.set_title(target, fontsize=13, fontweight="bold", pad=6)
+            # Label each bar with its condition name (rotated 90°)
+            tick_pos = [(c_idx - (n_c - 1) / 2.0) * bar_w_sub
+                        for c_idx in range(n_c)]
+            ax_sub.set_xticks(tick_pos)
+            ax_sub.set_xticklabels(conditions, rotation=90, ha="center", fontsize=8)
+            ax_sub.tick_params(axis="x", length=0)
+            ax_sub.set_xlim(-0.5 - bar_w_sub * 0.5, 0.5 + bar_w_sub * 0.5)
 
         # save PDF + PNG
         for ext in ("pdf", "png"):
@@ -1076,7 +1168,7 @@ def main():
         import tkinter as tk
         tk.Tk().destroy()
         hk_gene, experiment_name, condition_map, control_condition, \
-            output_path, exclude_conditions = \
+            output_path, exclude_conditions, condition_order = \
             tkinter_config_ui(samples, targets,
                               default_output=default_out,
                               input_path=input_path)
@@ -1094,6 +1186,7 @@ def main():
         control_condition  = "Control"
         output_path        = default_out
         exclude_conditions = []
+        condition_order    = []
 
     control_samples = [s for s, c in condition_map.items()
                        if c == control_condition]
@@ -1141,7 +1234,8 @@ def main():
     plot_prefix = os.path.splitext(output_path)[0]
     try:
         create_plots(df_avg, hk_gene, experiment_name, plot_prefix,
-                     exclude_conditions=exclude_conditions)
+                     exclude_conditions=exclude_conditions,
+                     condition_order=condition_order)
     except ImportError:
         print("  (matplotlib not installed — skipping plots)")
 
